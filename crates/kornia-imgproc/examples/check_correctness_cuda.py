@@ -16,34 +16,35 @@ Run from repo root:
 Algorithm notes
 ---------------
 resize bilinear  — half-pixel alignment (dx+0.5)*scale-0.5, clamped taps.
-                   Matches cv2.INTER_LINEAR exactly (both use BORDER_REPLICATE
-                   internally for the 2-tap edge case).
+                   Uses the same interpolation convention and edge behavior as
+                   cv2.INTER_LINEAR.
 
-resize nearest   — floor((dx+0.5)*scale), clamped. Matches cv2.INTER_NEAREST.
+resize nearest   — floor((dx+0.5)*scale), clamped. cv2.INTER_NEAREST
+                   uses floor(dx*scale), without the half-pixel offset.
 
 resize bicubic   — Keys a=-0.5, half-pixel alignment, BORDER_REPLICATE for OOB
-                   taps. cv2.INTER_CUBIC also uses a=-0.5 and BORDER_REPLICATE.
-                   Expect ≤3e-4 max error (f32 FMA vs double accumulation).
+                   taps. cv2.INTER_CUBIC uses a=-0.75, both clamp OOB taps to
+                   edge pixels. Different kernels, it's report-only.
 
 resize lanczos   — Our kernel is Lanczos-3 (3-lobe, 6-tap separable).
                    cv2.INTER_LANCZOS4 is Lanczos-4 (4-lobe, 8-tap 2D).
-                   DIFFERENT KERNEL — results will diverge. We report max error
-                   for information only; no pass/fail threshold applied.
+                   Different kernel so results will diverge. We report max error
+                   for information only and no pass/fail threshold applied.
 
 warp bilinear    — Centre-pixel OOB → zero (BORDER_CONSTANT). The +1 tap at
                    source edges is clamped to the last row/column (BORDER_REPLICATE),
                    mirroring the CPU warp_affine inner loop.
                    cv2 warpAffine uses BORDER_CONSTANT for both, so pixels whose
                    bilinear stencil touches the source border differ. Identity and
-                   interior pixels match cv2 closely; edge-touching pixels do not.
+                   interior pixels match cv2 closely but pixels touching the edge don't.
 
 warp nearest     — Centre-pixel OOB → zero, rounded tap clamped into [0, src-1].
                    Matches cv2.INTER_NEAREST.
 
 warp bicubic     — Keys a=-0.5, BORDER_REPLICATE for the 4×4 OOB taps.
-                   cv2 INTER_CUBIC + BORDER_CONSTANT=0 uses zero for OOB taps.
-                   Interior pixels match; border pixels where some 4×4 taps are
-                   OOB will differ. We report interior (inner 80%) separately.
+                   cv2 INTER_CUBIC uses a=-0.75 and BORDER_CONSTANT=0. The
+                   kernel and border rules differ; we report the interior
+                   (inner 80%) separately.
 
 warp lanczos     — Our kernel is Lanczos-3 (6-tap 2D).
                    cv2.INTER_LANCZOS4 is Lanczos-4 (8-tap 2D). REPORT ONLY.
@@ -57,22 +58,15 @@ import sys
 import cv2
 import numpy as np
 
+from correctness_helpers import oracle_banner, ramp, report
+
 RESIZE_BIN = "./target/release/examples/dump_cuda_resize"
 WARP_BIN   = "./target/release/examples/dump_cuda_warp_affine"
 MORPH_BIN  = "./target/release/examples/dump_cuda_morphology"
 
-PASS = "\033[32m✅ PASS\033[0m"
-FAIL = "\033[31m❌ FAIL\033[0m"
-INFO = "\033[33m⚠  INFO\033[0m"
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def ramp(n_elements: int) -> np.ndarray:
-    """Same ramp as the Rust examples: arange(N) / (N-1), f32."""
-    return (np.arange(n_elements, dtype=np.float64) / max(n_elements - 1, 1)).astype(np.float32)
-
 
 def run_rust_resize(mode: str, sw: int, sh: int, dw: int, dh: int) -> np.ndarray:
     out = subprocess.run(
@@ -108,35 +102,6 @@ def rotation_matrix_cv(w: int, h: int, angle_deg: float) -> np.ndarray:
     return cv2.getRotationMatrix2D((cx, cy), angle_deg, 1.0)
 
 
-def report(label: str, gpu: np.ndarray, ref: np.ndarray, tol: float | None,
-           interior_only: bool = False) -> bool:
-    """Compare gpu vs ref, report stats, return True if within tol."""
-    if interior_only:
-        h, w = gpu.shape[:2]
-        m = max(1, int(min(h, w) * 0.1))
-        gpu_c = gpu[m:h-m, m:w-m]
-        ref_c = ref[m:h-m, m:w-m]
-        tag = " (interior)"
-    else:
-        gpu_c, ref_c, tag = gpu, ref, ""
-
-    diff = np.abs(gpu_c.astype(np.float64) - ref_c.astype(np.float64))
-    max_err = float(diff.max())
-    mean_err = float(diff.mean())
-
-    if tol is None:
-        status = INFO
-        verdict = f"max={max_err:.2e}  mean={mean_err:.2e}{tag}  (report only)"
-        ok = True
-    else:
-        ok = max_err <= tol
-        status = PASS if ok else FAIL
-        verdict = f"max={max_err:.2e}  mean={mean_err:.2e}{tag}  tol={tol:.0e}"
-
-    print(f"  {status}  {label:<48}  {verdict}")
-    return ok
-
-
 # ---------------------------------------------------------------------------
 # Resize checks
 # ---------------------------------------------------------------------------
@@ -152,19 +117,24 @@ def check_resize() -> bool:
     #          Convention mismatch, not a bug. Yields ~1-pixel shift for integer scales.
     #
     # bicubic: kornia-rs clamps OOB 4×4 taps to the edge pixel (BORDER_REPLICATE).
-    #          cv2.resize INTER_CUBIC uses BORDER_REFLECT_101 internally for OOB taps.
-    #          Interior pixels agree; border pixels diverge.
-    #          For upscale the source coords go more negative → more OOB taps → larger error.
+    #          cv2.resize INTER_CUBIC also clamps OOB taps, but uses Keys a=-0.75
+    #          instead of kornia-rs's a=-0.5. The kernel differs throughout.
     cases = [
         # (mode,  sw,  sh,  dw,  dh,  cv2_interp,              tol,   interior)
         ("bilinear", 64, 48, 32, 24, cv2.INTER_LINEAR,  2e-5,  False),
         ("bilinear", 32, 24, 64, 48, cv2.INTER_LINEAR,  2e-5,  False),  # upscale
         ("nearest",  64, 48, 32, 24, cv2.INTER_NEAREST, None,  False),  # convention diff
         ("nearest",  64, 48, 21, 16, cv2.INTER_NEAREST, None,  False),  # convention diff
-        ("bicubic",  64, 48, 32, 24, cv2.INTER_CUBIC,   None,  False),  # border diff
-        ("bicubic",  32, 24, 64, 48, cv2.INTER_CUBIC,   None,  False),  # border diff
+        ("bicubic",  64, 48, 32, 24, cv2.INTER_CUBIC,   None,  False),  # kernel diff
+        ("bicubic",  32, 24, 64, 48, cv2.INTER_CUBIC,   None,  False),  # kernel diff
         ("lanczos",  64, 48, 32, 24, cv2.INTER_LANCZOS4, None, False),  # diff kernel
     ]
+
+    report_only = sum(tol is None for _, _, _, _, _, _, tol, _ in cases)
+    print(
+        f"  Comparisons: {len(cases) - report_only} gating, "
+        f"{report_only} report-only"
+    )
 
     for mode, sw, sh, dw, dh, interp, tol, interior in cases:
         n_src = sw * sh * 3
@@ -213,9 +183,15 @@ def check_warp() -> bool:
         ("nearest",   64,  64,   0.0,  1e-6,   False),
         ("nearest",   64,  64,  90.0,  1e-6,   False),
         ("bicubic",   64,  64,   0.0,  3e-4,   False),   # identity — no border effect
-        ("bicubic",   64,  64,  30.0,  None,   False),   # border diff, report only
+        ("bicubic",   64,  64,  30.0,  None,   False),   # kernel + border
         ("lanczos",   64,  64,  30.0,  None,   False),   # diff kernel, report only
     ]
+
+    report_only = sum(tol is None for _, _, _, _, tol, _ in cases)
+    print(
+        f"  Comparisons: {len(cases) - report_only} gating, "
+        f"{report_only} report-only"
+    )
 
     for mode, w, h, angle, tol, interior in cases:
         n = w * h * 3
@@ -277,6 +253,7 @@ def check_morphology() -> bool:
                 f"CUDA/OpenCV={np.count_nonzero(gpu != reference)}"
             )
 
+    print("  Comparisons: 2 gating, 0 report-only")
     return all_ok
 
 
@@ -299,6 +276,9 @@ def check_bins() -> bool:
 
 
 if __name__ == "__main__":
+    oracle_banner(cv2, np)
+    print(f"Python: {sys.version.split()[0]}")
+
     if not check_bins():
         sys.exit(1)
 
@@ -308,7 +288,8 @@ if __name__ == "__main__":
 
     print()
     if r_ok and w_ok and m_ok:
-        print("✅  ALL CHECKS PASSED")
+        print("✅  ALL GATING CHECKS PASSED")
     else:
-        print("❌  SOME CHECKS FAILED — see above")
+        print("❌  SOME GATING CHECKS FAILED — see above")
+    print("ℹ  Report-only comparisons are informational, not parity passes.")
     sys.exit(0 if (r_ok and w_ok and m_ok) else 1)
